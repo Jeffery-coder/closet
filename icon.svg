@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#F7F5F1"/>
+  <rect x="28" y="28" width="456" height="456" rx="92" fill="none" stroke="#E7E2D8" stroke-width="4"/>
+  <!-- Minimal hanger silhouette -->
+  <path d="M256 138 C256 116 286 116 286 138 C286 154 256 164 256 184 L256 196" fill="none" stroke="#1C1917" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M256 196 L112 292 C98 301 104 322 121 322 L391 322 C408 322 414 301 400 292 L256 196 Z" fill="none" stroke="#1C1917" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Subtle garment drape accent -->
+  <path d="M168 322 L152 384 L360 384 L344 322" fill="#9A6B4C" fill-opacity="0.16" stroke="#9A6B4C" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

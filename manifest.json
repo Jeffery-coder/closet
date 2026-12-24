@@ -1,0 +1,24 @@
+{
+  "name": "素衣 · 极简衣橱",
+  "short_name": "素衣衣橱",
+  "description": "极简私人衣橱管理、每日穿搭打卡与穿着成本统计",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F7F5F1",
+  "theme_color": "#F7F5F1",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
