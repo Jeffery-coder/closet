@@ -1007,6 +1007,10 @@ function renderStats(statsMap) {
           一键清空演示数据，开始记录我的衣橱
         </button>
       ` : ''}
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:11.5px;color:var(--ink-3);">
+        <span>当前版本：v1.5（含天气×风格智能搭配）</span>
+        <button type="button" id="btn-force-update" style="color:var(--accent);font-weight:500;">检查更新</button>
+      </div>
     </div>
   `;
 
@@ -1051,6 +1055,22 @@ function renderStats(statsMap) {
       await storage.clearDemoData();
       await reloadAll();
       showToast('演示数据已清空');
+    };
+  }
+
+  const updateBtn = el.querySelector('#btn-force-update');
+  if (updateBtn) {
+    updateBtn.onclick = async () => {
+      showToast('正在检查并刷新最新版本...');
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.update().catch(() => {})));
+      }
+      location.reload();
     };
   }
 }
@@ -2402,8 +2422,16 @@ document.querySelectorAll('.tab-item').forEach((btn) => {
 document.getElementById('fab-btn').onclick = () => openQuickMenu();
 
 if ('serviceWorker' in navigator) {
+  let refreshing = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (refreshing) return;
+    refreshing = true;
+    location.reload();
+  });
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker.register('./sw.js').then((reg) => {
+      reg.update().catch(() => {});
+    }).catch(() => {});
   });
 }
 
