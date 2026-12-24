@@ -5,12 +5,24 @@ import {
   makeGarmentIllustration,
   DEFAULT_CATEGORIES,
   SEASONS,
+  STYLES,
+  PRESET_CITIES,
   STATUSES,
   COLORS
 } from './db.js';
 
 const OCCASIONS = ['通勤', '休闲', '约会', '正式', '运动', '旅行'];
 const COMFORT_TAGS = ['偏冷', '刚好', '偏热'];
+const NEUTRAL_COLORS = new Set(['米白', '纯白', '燕麦', '卡其', '浅灰', '炭黑', '藏青']);
+const EARTH_COLORS = new Set(['米白', '燕麦', '卡其', '焦糖', '炭黑']);
+
+const MANUAL_WEATHER_BANDS = [
+  { id: 'freezing', label: '寒冬 <8°C', temp: 4, min: 0, max: 8, desc: '寒冷', rainProb: 10 },
+  { id: 'chilly', label: '偏冷 8-16°C', temp: 12, min: 8, max: 16, desc: '凉爽偏冷', rainProb: 15 },
+  { id: 'mild', label: '舒适 17-23°C', temp: 20, min: 16, max: 24, desc: '舒适宜人', rainProb: 15 },
+  { id: 'warm', label: '温暖 24-28°C', temp: 26, min: 22, max: 29, desc: '温暖', rainProb: 20 },
+  { id: 'hot', label: '炎热 >28°C', temp: 32, min: 27, max: 35, desc: '炎热', rainProb: 20 }
+];
 
 // ---- Global State ----
 const state = {
@@ -19,6 +31,9 @@ const state = {
   logsMap: {}, // { 'YYYY-MM-DD': { date, itemIds, photo, note, occasion, comfort } }
   outfits: [],
   categories: [...DEFAULT_CATEGORIES],
+  location: null, // { name, sub, lat, lon }
+  preferredStyle: '全部',
+  weather: null, // { temp, feelsLike, min, max, code, desc, rainProb, isRain, fetchedAt, locKey, isManual }
   // Wardrobe filters
   search: '',
   category: '全部',
@@ -117,6 +132,100 @@ function showToast(msg) {
   el.classList.add('show');
   clearTimeout(showToast._timer);
   showToast._timer = setTimeout(() => el.classList.remove('show'), 2100);
+}
+
+// ---- Weather Helpers (Open-Meteo, free & no API key) ----
+function decodeWmoCode(code) {
+  if (code === 0) return { desc: '晴朗', isRain: false };
+  if (code <= 3) return { desc: code === 1 ? '晴间多云' : code === 2 ? '多云' : '阴天', isRain: false };
+  if (code === 45 || code === 48) return { desc: '有雾', isRain: false };
+  if (code >= 51 && code <= 57) return { desc: '毛毛雨', isRain: true };
+  if (code >= 61 && code <= 67) return { desc: code <= 63 ? '小到中雨' : '大雨', isRain: true };
+  if (code >= 71 && code <= 77) return { desc: '降雪', isRain: true };
+  if (code >= 80 && code <= 82) return { desc: '阵雨', isRain: true };
+  if (code >= 85 && code <= 86) return { desc: '阵雪', isRain: true };
+  if (code >= 95) return { desc: '雷阵雨', isRain: true };
+  return { desc: '多云', isRain: false };
+}
+
+async function fetchWeatherForLocation(loc, force = false) {
+  if (!loc) return null;
+  const locKey = `${loc.lat.toFixed(2)},${loc.lon.toFixed(2)}`;
+  if (!force && state.weather && state.weather.locKey === locKey && !state.weather.isManual && Date.now() - state.weather.fetchedAt < 30 * 60 * 1000) {
+    return state.weather;
+  }
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${loc.lat}&longitude=${loc.lon}&current=temperature_2m,apparent_temperature,weather_code&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=1`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('天气获取失败');
+  const data = await res.json();
+  const cur = data.current || {};
+  const daily = data.daily || {};
+  const code = Number(cur.weather_code ?? 2);
+  const wmo = decodeWmoCode(code);
+  const rainProb = Number(daily.precipitation_probability_max?.[0] ?? 0);
+  const weather = {
+    temp: Math.round(Number(cur.temperature_2m ?? 18)),
+    feelsLike: Math.round(Number(cur.apparent_temperature ?? cur.temperature_2m ?? 18)),
+    min: Math.round(Number(daily.temperature_2m_min?.[0] ?? cur.temperature_2m ?? 15)),
+    max: Math.round(Number(daily.temperature_2m_max?.[0] ?? cur.temperature_2m ?? 22)),
+    code,
+    desc: wmo.desc,
+    rainProb,
+    isRain: wmo.isRain || rainProb >= 45,
+    fetchedAt: Date.now(),
+    locKey,
+    isManual: false
+  };
+  state.weather = weather;
+  return weather;
+}
+
+async function searchCities(query) {
+  const q = query.trim();
+  if (!q) return [];
+  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=6&language=zh&format=json`;
+  const res = await fetch(url);
+  if (!res.ok) return [];
+  const data = await res.json();
+  return (data.results || []).map((r) => ({
+    name: r.name,
+    sub: [r.admin1, r.country].filter((x) => x && x !== r.name).join(' · '),
+    lat: r.latitude,
+    lon: r.longitude
+  }));
+}
+
+function getWeatherProfile(weather) {
+  if (!weather) {
+    return { seasons: ['春', '秋', '冬'], needCoat: 'optional', avoidLightShoes: false, advice: '选择所在地后，将按实时气温与降水为你智能匹配层次' };
+  }
+  const t = weather.feelsLike ?? weather.temp;
+  const spread = (weather.max ?? t) - (weather.min ?? t);
+  let seasons, needCoat, baseText;
+  if (t < 10) {
+    seasons = ['冬'];
+    needCoat = 'must';
+    baseText = '气温偏低，建议保暖内搭 + 厚外套叠穿';
+  } else if (t < 17) {
+    seasons = ['秋', '冬'];
+    needCoat = 'prefer';
+    baseText = '体感微冷，适合针织/衬衫配外套';
+  } else if (t < 24) {
+    seasons = ['春', '秋'];
+    needCoat = spread >= 8 ? 'prefer' : 'optional';
+    baseText = spread >= 8 ? `舒适但昼夜温差大（${weather.min}°~${weather.max}°），建议备一件薄外套` : '温度舒适，轻薄单穿或轻叠穿刚好';
+  } else {
+    seasons = ['夏', '春'];
+    needCoat = 'none';
+    baseText = '气温较高，优先轻薄透气单品，无需外套';
+  }
+  const rainTip = weather.isRain ? `；今日${weather.desc}（降水概率 ${weather.rainProb}%），已避开浅色鞋并记得带伞` : '';
+  return {
+    seasons,
+    needCoat,
+    avoidLightShoes: Boolean(weather.isRain),
+    advice: baseText + rainTip
+  };
 }
 
 // ---- Sheet Modal Controller ----
@@ -620,13 +729,17 @@ function renderOutfits() {
   const el = document.getElementById('view-outfits');
   const itemById = Object.fromEntries(state.items.map((i) => [i.id, i]));
 
+  const inspireSub = state.location && state.weather
+    ? `${state.location.name} ${state.weather.temp}°C ${state.weather.desc}${state.preferredStyle !== '全部' ? ` · ${state.preferredStyle}` : ''}`
+    : '选所在地自动匹配实时天气 + 个人风格搭一套';
+
   const inspireHtml = `
     <div class="inspire-card">
       <div>
-        <div style="font-size:14.5px;font-weight:600;color:var(--ink);">不知道今天穿什么？</div>
-        <div style="font-size:12px;color:var(--ink-2);margin-top:2px;">按季节智能抽一套，优先唤醒压箱底单品</div>
+        <div style="font-size:14.5px;font-weight:600;color:var(--ink);">今日穿什么 · 智能搭配</div>
+        <div style="font-size:12px;color:var(--ink-2);margin-top:2px;">${esc(inspireSub)}</div>
       </div>
-      <button class="text-pill-btn primary" id="btn-open-inspire" style="flex-shrink:0;">随机抽一套</button>
+      <button class="text-pill-btn primary" id="btn-open-inspire" style="flex-shrink:0;">帮我搭一套</button>
     </div>
   `;
 
@@ -952,6 +1065,15 @@ function openQuickMenu() {
       <button class="text-pill-btn" id="sheet-close">关闭</button>
     </div>
     <div class="quick-menu">
+      <button class="quick-menu-item" id="qm-inspire">
+        <div class="quick-menu-icon accent">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        </div>
+        <div>
+          <div class="quick-menu-title">今日穿什么 · 天气智能搭配</div>
+          <div class="quick-menu-desc">按当地实时天气与你的风格随机搭一套</div>
+        </div>
+      </button>
       <button class="quick-menu-item" id="qm-log-today">
         <div class="quick-menu-icon accent">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M8 3.2v3.3M16 3.2v3.3M3.5 9.8h17"/></svg>
@@ -982,6 +1104,7 @@ function openQuickMenu() {
     </div>
   `, (root) => {
     root.querySelector('#sheet-close').onclick = closeSheet;
+    root.querySelector('#qm-inspire').onclick = () => openInspireSheet();
     root.querySelector('#qm-log-today').onclick = () => openLogForm(todayStr());
     root.querySelector('#qm-add-item').onclick = () => openItemForm();
     root.querySelector('#qm-add-outfit').onclick = () => openOutfitForm();
@@ -1061,6 +1184,7 @@ function openItemDetail(itemId) {
     <div class="detail-meta-list">
       <div class="detail-meta-row"><span>品类</span><span>${esc(item.category)}</span></div>
       <div class="detail-meta-row"><span>适用季节</span><span>${(item.seasons || []).join(' / ') || '未设置'}</span></div>
+      <div class="detail-meta-row"><span>风格标签</span><span>${(item.styles || []).join(' / ') || '百搭'}</span></div>
       <div class="detail-meta-row"><span>色系</span><span style="display:inline-flex;align-items:center;gap:6px;"><span class="color-swatch" style="background:${item.colorHex || '#D8CCBA'}"></span>${esc(item.color || '未设置')}</span></div>
       <div class="detail-meta-row"><span>品牌</span><span>${esc(item.brand || '—')}</span></div>
       <div class="detail-meta-row"><span>购入价格</span><span>${item.price ? formatMoney(item.price) : '—'}</span></div>
@@ -1170,8 +1294,9 @@ function openItemDetail(itemId) {
 function openItemForm(editId = null) {
   const existing = editId ? state.items.find((i) => i.id === editId) : null;
   let draftPhoto = existing?.photo || '';
-  let selCat = existing?.category || '上衣';
+  let selCat = existing?.category || state.categories[0] || '上衣';
   let selSeasons = new Set(existing?.seasons || ['秋', '冬']);
+  let selStyles = new Set(existing?.styles || []);
   let selColor = existing?.color || '米白';
   let selColorHex = existing?.colorHex || '#F3EFE6';
   let selStatus = existing?.status || 'active';
@@ -1208,6 +1333,13 @@ function openItemForm(editId = null) {
         <label class="field-label">适用季节（可多选）</label>
         <div class="filter-pills" id="f-seasons">
           ${SEASONS.map((s) => `<button type="button" class="mini-pill ${selSeasons.has(s) ? 'active' : ''}" data-fseason="${s}">${s}</button>`).join('')}
+        </div>
+      </div>
+
+      <div>
+        <label class="field-label">风格标签（可多选，用于智能搭配）</label>
+        <div class="filter-pills" id="f-styles">
+          ${STYLES.map((st) => `<button type="button" class="mini-pill ${selStyles.has(st) ? 'active' : ''}" data-fstyle="${st}">${st}</button>`).join('')}
         </div>
       </div>
 
@@ -1323,6 +1455,14 @@ function openItemForm(editId = null) {
         btn.classList.toggle('active', selSeasons.has(s));
       };
     });
+    root.querySelectorAll('[data-fstyle]').forEach((btn) => {
+      btn.onclick = () => {
+        const st = btn.dataset.fstyle;
+        if (selStyles.has(st)) selStyles.delete(st);
+        else selStyles.add(st);
+        btn.classList.toggle('active', selStyles.has(st));
+      };
+    });
     root.querySelectorAll('[data-fcolor]').forEach((btn) => {
       btn.onclick = () => {
         selColor = btn.dataset.fcolor;
@@ -1346,6 +1486,7 @@ function openItemForm(editId = null) {
         name,
         category: selCat,
         seasons: Array.from(selSeasons),
+        styles: Array.from(selStyles),
         color: selColor,
         colorHex: selColorHex,
         brand: root.querySelector('#f-brand').value.trim(),
@@ -1678,28 +1819,74 @@ function openOutfitForm(editId = null) {
 
 function openInspireSheet() {
   const statsMap = computeItemStats();
-  let selSeason = '全部';
+  let selStyle = state.preferredStyle || '全部';
   let preferUnderworn = true;
-  let picked = [];
+  let cityPickerOpen = !state.location;
+  let weatherLoading = false;
+  let weatherError = '';
+  let picked = []; // [{ slot, item }]
 
-  function weightedPick(pool) {
-    if (!pool.length) return null;
-    if (!preferUnderworn) return pool[Math.floor(Math.random() * pool.length)];
-    // Prefer items with fewer wears so neglected clothes get rediscovered
-    const weights = pool.map((it) => 1 / (1 + (statsMap[it.id]?.totalWears || 0) * 0.45));
-    const total = weights.reduce((a, b) => a + b, 0);
-    let r = Math.random() * total;
-    for (let i = 0; i < pool.length; i++) {
-      r -= weights[i];
-      if (r <= 0) return pool[i];
+  function scoreCandidate(it, existingItems, profile) {
+    let w = 1.0;
+    // 1. Style preference
+    if (selStyle !== '全部') {
+      const sts = it.styles || [];
+      if (sts.includes(selStyle)) w *= 4.0;
+      else if (sts.length === 0) w *= 1.1; // unlabeled stays versatile
+      else w *= 0.35;
     }
-    return pool[pool.length - 1];
+    // 2. Weather season fit
+    const itemSeasons = it.seasons || [];
+    if (itemSeasons.length > 0 && profile.seasons.length > 0) {
+      const exactPrimary = itemSeasons.includes(profile.seasons[0]);
+      const matchAny = profile.seasons.some((s) => itemSeasons.includes(s));
+      if (exactPrimary) w *= 3.0;
+      else if (matchAny) w *= 1.8;
+      else w *= 0.15;
+    }
+    // 3. Rainy day: avoid pure white / cream shoes
+    if (profile.avoidLightShoes && it.category === '鞋履' && (it.color === '纯白' || it.color === '米白')) {
+      w *= 0.2;
+    }
+    // 4. Color harmony with already picked items
+    const existingColors = existingItems.map((x) => x.color).filter(Boolean);
+    const nonNeutrals = existingColors.filter((c) => !NEUTRAL_COLORS.has(c));
+    if (it.color) {
+      if (NEUTRAL_COLORS.has(it.color)) {
+        w *= 1.35;
+      } else if (existingColors.every((c) => EARTH_COLORS.has(c)) && EARTH_COLORS.has(it.color)) {
+        w *= 1.5; // cohesive earth-tone look
+      } else if (nonNeutrals.length >= 1 && !nonNeutrals.includes(it.color)) {
+        w *= 0.4; // avoid clashing multiple bright colors
+      }
+    }
+    // 5. Rediscover underworn items
+    if (preferUnderworn) {
+      w *= 1 / (1 + (statsMap[it.id]?.totalWears || 0) * 0.35);
+    }
+    return Math.max(0.05, w);
   }
 
-  function generate() {
-    const pool = state.items.filter(
-      (i) => i.status === 'active' && !statsMap[i.id]?.needsWash && (selSeason === '全部' || (i.seasons || []).includes(selSeason))
-    );
+  function weightedPick(pool, existingItems, profile, excludeId = null) {
+    const candidates = pool.filter((x) => x.id !== excludeId);
+    if (!candidates.length) return null;
+    const weights = candidates.map((it) => scoreCandidate(it, existingItems, profile));
+    const total = weights.reduce((a, b) => a + b, 0);
+    let r = Math.random() * total;
+    for (let i = 0; i < candidates.length; i++) {
+      r -= weights[i];
+      if (r <= 0) return candidates[i];
+    }
+    return candidates[candidates.length - 1];
+  }
+
+  function getCleanPool() {
+    return state.items.filter((i) => i.status === 'active' && !statsMap[i.id]?.needsWash);
+  }
+
+  function generateAll() {
+    const profile = getWeatherProfile(state.weather);
+    const pool = getCleanPool();
     const byCat = (cat) => pool.filter((i) => i.category === cat);
     const dresses = byCat('连衣裙');
     const tops = byCat('上衣');
@@ -1708,105 +1895,330 @@ function openInspireSheet() {
     const shoes = byCat('鞋履');
     const bags = byCat('包袋');
 
-    const res = [];
-    const useDress = dresses.length > 0 && (tops.length === 0 || bottoms.length === 0 || Math.random() < 0.28);
-    if (useDress) {
-      res.push(weightedPick(dresses));
-    } else {
-      const top = weightedPick(tops);
-      const bottom = weightedPick(bottoms);
-      if (top) res.push(top);
-      if (bottom) res.push(bottom);
-    }
-    if (coats.length > 0 && (selSeason === '冬' || selSeason === '秋' || Math.random() < 0.55)) {
-      res.push(weightedPick(coats));
-    }
-    if (shoes.length > 0) res.push(weightedPick(shoes));
-    if (bags.length > 0) res.push(weightedPick(bags));
+    const chosen = [];
+    const curItems = () => chosen.map((c) => c.item);
 
-    // Fallback if user renamed all categories
-    if (res.length === 0 && pool.length > 0) {
-      const shuffled = [...pool].sort(() => Math.random() - 0.5);
-      res.push(...shuffled.slice(0, Math.min(3, shuffled.length)));
+    const dressChance = profile.needCoat === 'none' ? 0.42 : profile.needCoat === 'must' ? 0.12 : 0.25;
+    const useDress = dresses.length > 0 && (tops.length === 0 || bottoms.length === 0 || Math.random() < dressChance);
+
+    if (useDress) {
+      const d = weightedPick(dresses, curItems(), profile);
+      if (d) chosen.push({ slot: '连衣裙', item: d });
+    } else {
+      const top = weightedPick(tops, curItems(), profile);
+      if (top) chosen.push({ slot: '上衣', item: top });
+      const bottom = weightedPick(bottoms, curItems(), profile);
+      if (bottom) chosen.push({ slot: '下装', item: bottom });
     }
-    picked = res.filter(Boolean);
+
+    if (coats.length > 0 && profile.needCoat !== 'none') {
+      const takeCoat = profile.needCoat === 'must' || (profile.needCoat === 'prefer' ? Math.random() < 0.85 : Math.random() < 0.35);
+      if (takeCoat) {
+        const coat = weightedPick(coats, curItems(), profile);
+        if (coat) chosen.push({ slot: '外套', item: coat });
+      }
+    }
+
+    if (shoes.length > 0) {
+      const shoe = weightedPick(shoes, curItems(), profile);
+      if (shoe) chosen.push({ slot: '鞋履', item: shoe });
+    }
+    if (bags.length > 0) {
+      const bag = weightedPick(bags, curItems(), profile);
+      if (bag) chosen.push({ slot: '包袋', item: bag });
+    }
+
+    // Fallback when user uses fully custom categories
+    if (chosen.length === 0 && pool.length > 0) {
+      const rest = [...pool];
+      for (let k = 0; k < Math.min(3, rest.length); k++) {
+        const pick = weightedPick(rest, curItems(), profile);
+        if (!pick) break;
+        chosen.push({ slot: pick.category, item: pick });
+        const idx = rest.findIndex((x) => x.id === pick.id);
+        if (idx >= 0) rest.splice(idx, 1);
+      }
+    }
+    picked = chosen;
   }
 
-  function draw(root) {
-    const preview = root.querySelector('#inspire-preview');
-    if (picked.length === 0) {
-      preview.innerHTML = `<div class="empty-state" style="padding:20px 0;"><p style="margin:0;">当前季节下暂无可搭配的洁净在穿单品</p></div>`;
+  function swapSingle(slotIdx) {
+    const entry = picked[slotIdx];
+    if (!entry) return;
+    const profile = getWeatherProfile(state.weather);
+    const pool = getCleanPool().filter((i) => i.category === entry.slot);
+    const others = picked.filter((_, idx) => idx !== slotIdx).map((x) => x.item);
+    const next = weightedPick(pool, others, profile, entry.item.id);
+    if (!next) {
+      showToast(`「${entry.slot}」里没有其他可替换的洁净单品了`);
       return;
     }
-    preview.innerHTML = `
-      <div class="worn-strip">
-        ${picked.map((it) => `
-          <div class="worn-mini">
-            <img src="${getItemPhoto(it)}" alt="" />
-            <div class="worn-mini-name">${esc(it.name)}</div>
-          </div>
-        `).join('')}
-      </div>
-    `;
+    picked[slotIdx] = { slot: entry.slot, item: next };
   }
 
-  generate();
+  function renderBody(root) {
+    const profile = getWeatherProfile(state.weather);
+    const w = state.weather;
+    const loc = state.location;
 
-  openSheet(`
-    <div class="sheet-head">
-      <h3 class="sheet-title">今日穿搭灵感</h3>
-      <button class="text-pill-btn" id="ins-close">关闭</button>
-    </div>
-    <div class="form-stack">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-        <div class="filter-pills">
-          ${['全部', ...SEASONS].map((s) => `<button type="button" class="mini-pill ${selSeason === s ? 'active' : ''}" data-ins-season="${s}">${s}</button>`).join('')}
+    root.innerHTML = `
+      <div class="sheet-head">
+        <h3 class="sheet-title">今日穿搭 · 天气 × 风格</h3>
+        <button class="text-pill-btn" id="ins-close">关闭</button>
+      </div>
+
+      <div class="form-stack">
+        <!-- Weather & Location Box -->
+        <div class="weather-box">
+          <div class="weather-top">
+            <div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <strong style="font-size:14.5px;">${loc ? esc(loc.name) : (w?.isManual ? '手动温度模式' : '未选择城市')}</strong>
+                ${w && !w.isManual ? `<span class="soft-tag">${esc(w.desc)}</span>` : ''}
+                ${w?.isManual ? `<span class="soft-tag">手动</span>` : ''}
+              </div>
+              <div style="font-size:11.5px;color:var(--ink-3);margin-top:2px;">
+                ${weatherLoading
+                  ? '正在获取当地实时天气...'
+                  : w
+                    ? `今日 ${w.min}°C ~ ${w.max}°C · 体感 ${w.feelsLike ?? w.temp}°C${w.rainProb ? ` · 降水 ${w.rainProb}%` : ''}`
+                    : (weatherError || '选择所在地自动匹配实时温度与降雨')}
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+              ${w ? `<div class="weather-temp">${w.temp}°</div>` : ''}
+              <button type="button" class="text-pill-btn" id="btn-toggle-city">${cityPickerOpen ? '收起' : (loc ? '换城市' : '选城市')}</button>
+            </div>
+          </div>
+
+          <div class="weather-advice">${esc(profile.advice)}</div>
+
+          ${cityPickerOpen ? `
+            <div style="border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:8px;">
+              <div style="display:flex;gap:6px;">
+                <input class="field-input" id="city-search-input" placeholder="输入城市名（如：苏州、东京、伦敦）" style="height:36px;font-size:13px;" />
+                <button type="button" class="text-pill-btn primary" id="btn-city-search" style="height:36px;flex-shrink:0;">搜索</button>
+                <button type="button" class="text-pill-btn" id="btn-geo-loc" style="height:36px;flex-shrink:0;" title="自动定位">定位</button>
+              </div>
+              <div id="city-search-results"></div>
+              <div>
+                <div class="filter-group-label">常用城市</div>
+                <div class="filter-pills">
+                  ${PRESET_CITIES.map((c, idx) => `
+                    <button type="button" class="mini-pill ${loc?.name === c.name ? 'active' : ''}" data-preset-city="${idx}">${c.name}</button>
+                  `).join('')}
+                </div>
+              </div>
+              <div>
+                <div class="filter-group-label">离线/手动选择今日温度</div>
+                <div class="filter-pills">
+                  ${MANUAL_WEATHER_BANDS.map((b, idx) => `
+                    <button type="button" class="mini-pill ${w?.isManual && w?.manualId === b.id ? 'active' : ''}" data-manual-band="${idx}">${b.label}</button>
+                  `).join('')}
+                </div>
+              </div>
+            </div>
+          ` : ''}
         </div>
-        <button type="button" class="mini-pill ${preferUnderworn ? 'active' : ''}" id="btn-ins-underworn">优先唤醒少穿</button>
-      </div>
-      <div id="inspire-preview"></div>
-      <div class="data-actions">
-        <button type="button" class="outline-btn" id="btn-ins-reroll">换一套灵感</button>
-        <button type="button" class="outline-btn" id="btn-ins-save">存为搭配模板</button>
-      </div>
-      <button type="button" class="primary-btn accent" id="btn-ins-wear">今天就穿这套（一键打卡）</button>
-    </div>
-  `, (root) => {
-    draw(root);
-    root.querySelector('#ins-close').onclick = closeSheet;
 
-    root.querySelectorAll('[data-ins-season]').forEach((btn) => {
+        <!-- Style & Options -->
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <span class="field-label" style="margin:0;">穿搭风格偏好</span>
+            <button type="button" class="mini-pill ${preferUnderworn ? 'active' : ''}" id="btn-ins-underworn">优先唤醒少穿</button>
+          </div>
+          <div class="filter-pills">
+            ${['全部', ...STYLES].map((st) => `
+              <button type="button" class="mini-pill ${selStyle === st ? 'active' : ''}" data-ins-style="${st}">${st === '全部' ? '不限风格' : st}</button>
+            `).join('')}
+          </div>
+        </div>
+
+        <!-- Generated Outfit Cards -->
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <span class="field-label" style="margin:0;">为你搭配的整套单品（点「换」可单件微调）</span>
+            <span style="font-size:11.5px;color:var(--ink-3);">${picked.length} 件</span>
+          </div>
+          ${picked.length === 0
+            ? `<div class="empty-state" style="padding:20px 0;"><p style="margin:0;">衣橱暂无可搭配的洁净在穿单品</p></div>`
+            : `<div class="worn-strip">
+                ${picked.map((entry, idx) => `
+                  <div class="inspire-item">
+                    <img src="${getItemPhoto(entry.item)}" alt="" />
+                    <button type="button" class="swap-one-btn" data-swap-idx="${idx}">换</button>
+                    <div class="worn-mini-name">${esc(entry.item.name)}</div>
+                  </div>
+                `).join('')}
+              </div>`
+          }
+        </div>
+
+        <div class="data-actions">
+          <button type="button" class="outline-btn" id="btn-ins-reroll">整套换一换</button>
+          <button type="button" class="outline-btn" id="btn-ins-save">存为搭配模板</button>
+        </div>
+        <button type="button" class="primary-btn accent" id="btn-ins-wear">今天就穿这套（一键打卡）</button>
+      </div>
+    `;
+
+    // Bind handlers
+    root.querySelector('#ins-close').onclick = closeSheet;
+    root.querySelector('#btn-toggle-city').onclick = () => {
+      cityPickerOpen = !cityPickerOpen;
+      renderBody(root);
+    };
+
+    async function selectCity(cityObj) {
+      state.location = cityObj;
+      await storage.saveLocation(cityObj);
+      cityPickerOpen = false;
+      weatherLoading = true;
+      weatherError = '';
+      renderBody(root);
+      try {
+        await fetchWeatherForLocation(cityObj, true);
+        weatherLoading = false;
+        generateAll();
+        showToast(`已切换至 ${cityObj.name}，按实时天气重新搭配`);
+      } catch {
+        weatherLoading = false;
+        weatherError = '当前无法获取实时天气，可点「换城市」选手动温度档';
+      }
+      render();
+      renderBody(root);
+    }
+
+    root.querySelectorAll('[data-preset-city]').forEach((btn) => {
+      btn.onclick = () => selectCity(PRESET_CITIES[Number(btn.dataset.presetCity)]);
+    });
+
+    root.querySelectorAll('[data-manual-band]').forEach((btn) => {
       btn.onclick = () => {
-        selSeason = btn.dataset.insSeason;
-        root.querySelectorAll('[data-ins-season]').forEach((b) => b.classList.toggle('active', b === btn));
-        generate();
-        draw(root);
+        const b = MANUAL_WEATHER_BANDS[Number(btn.dataset.manualBand)];
+        state.weather = {
+          temp: b.temp,
+          feelsLike: b.temp,
+          min: b.min,
+          max: b.max,
+          desc: b.desc,
+          rainProb: b.rainProb,
+          isRain: false,
+          fetchedAt: Date.now(),
+          isManual: true,
+          manualId: b.id
+        };
+        cityPickerOpen = false;
+        generateAll();
+        showToast(`已按「${b.label}」重新为你搭配`);
+        renderBody(root);
       };
     });
 
-    const underBtn = root.querySelector('#btn-ins-underworn');
-    underBtn.onclick = () => {
+    const searchBtn = root.querySelector('#btn-city-search');
+    const searchInput = root.querySelector('#city-search-input');
+    if (searchBtn && searchInput) {
+      const doSearch = async () => {
+        const q = searchInput.value.trim();
+        if (!q) return;
+        const resBox = root.querySelector('#city-search-results');
+        resBox.innerHTML = `<div style="font-size:12px;color:var(--ink-3);padding:4px 0;">正在搜索「${esc(q)}」...</div>`;
+        try {
+          const list = await searchCities(q);
+          if (!list.length) {
+            resBox.innerHTML = `<div style="font-size:12px;color:var(--ink-3);padding:4px 0;">未找到匹配城市，试试输入城市全称或拼音</div>`;
+            return;
+          }
+          resBox.innerHTML = `
+            <div class="city-results">
+              ${list.map((c, idx) => `
+                <button type="button" class="city-row" data-found-city="${idx}">
+                  <span><strong>${esc(c.name)}</strong> <small style="color:var(--ink-3);margin-left:4px;">${esc(c.sub)}</small></span>
+                  <span style="font-size:11.5px;color:var(--accent);">选择</span>
+                </button>
+              `).join('')}
+            </div>
+          `;
+          resBox.querySelectorAll('[data-found-city]').forEach((b) => {
+            b.onclick = () => selectCity(list[Number(b.dataset.foundCity)]);
+          });
+        } catch {
+          resBox.innerHTML = `<div style="font-size:12px;color:var(--danger);padding:4px 0;">网络异常，可使用下方手动温度档</div>`;
+        }
+      };
+      searchBtn.onclick = doSearch;
+      searchInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); doSearch(); }
+      });
+    }
+
+    const geoBtn = root.querySelector('#btn-geo-loc');
+    if (geoBtn) {
+      geoBtn.onclick = () => {
+        if (!navigator.geolocation) {
+          showToast('当前浏览器不支持定位，请直接选城市');
+          return;
+        }
+        geoBtn.textContent = '定位中...';
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            selectCity({
+              name: '当前位置',
+              sub: `${pos.coords.latitude.toFixed(2)}, ${pos.coords.longitude.toFixed(2)}`,
+              lat: pos.coords.latitude,
+              lon: pos.coords.longitude
+            });
+          },
+          () => {
+            geoBtn.textContent = '定位';
+            showToast('未获得定位权限，直接点选或搜索城市即可');
+          },
+          { timeout: 8000 }
+        );
+      };
+    }
+
+    root.querySelectorAll('[data-ins-style]').forEach((btn) => {
+      btn.onclick = async () => {
+        selStyle = btn.dataset.insStyle;
+        state.preferredStyle = selStyle;
+        await storage.savePreferredStyle(selStyle);
+        generateAll();
+        render();
+        renderBody(root);
+      };
+    });
+
+    root.querySelector('#btn-ins-underworn').onclick = () => {
       preferUnderworn = !preferUnderworn;
-      underBtn.classList.toggle('active', preferUnderworn);
-      generate();
-      draw(root);
+      generateAll();
+      renderBody(root);
     };
 
+    root.querySelectorAll('[data-swap-idx]').forEach((btn) => {
+      btn.onclick = () => {
+        swapSingle(Number(btn.dataset.swapIdx));
+        renderBody(root);
+      };
+    });
+
     root.querySelector('#btn-ins-reroll').onclick = () => {
-      generate();
-      draw(root);
+      generateAll();
+      renderBody(root);
     };
 
     root.querySelector('#btn-ins-save').onclick = async () => {
       if (!picked.length) return;
-      const name = prompt('给这套搭配起个名字：', `${selSeason === '全部' ? '灵感' : selSeason + '季'}穿搭`)?.trim();
+      const defaultTitle = `${selStyle === '全部' ? '灵感' : selStyle}${state.weather ? ` · ${state.weather.temp}°C` : ''}`;
+      const name = prompt('给这套搭配起个名字：', defaultTitle)?.trim();
       if (!name) return;
+      const prof = getWeatherProfile(state.weather);
       const outfit = {
         id: uid('outfit'),
         name,
-        seasons: selSeason === '全部' ? [] : [selSeason],
-        itemIds: picked.map((i) => i.id),
-        note: '由今日灵感生成',
+        seasons: prof.seasons,
+        itemIds: picked.map((x) => x.item.id),
+        note: state.weather ? `${state.location?.name || ''} ${state.weather.temp}°C ${state.weather.desc}`.trim() : '智能搭配生成',
         isDemo: false,
         createdAt: Date.now()
       };
@@ -1820,14 +2232,42 @@ function openInspireSheet() {
       if (!picked.length) return;
       const t = todayStr();
       const existing = state.logsMap[t] || { date: t, itemIds: [], note: '', photo: '' };
-      const merged = Array.from(new Set([...(existing.itemIds || []), ...picked.map((i) => i.id)]));
-      const nextLog = { ...existing, date: t, itemIds: merged, isDemo: false };
+      const merged = Array.from(new Set([...(existing.itemIds || []), ...picked.map((x) => x.item.id)]));
+      const autoWeatherNote = state.weather
+        ? `${state.location?.name || ''} ${state.weather.temp}°C ${state.weather.desc}${selStyle !== '全部' ? ` · ${selStyle}` : ''}`.trim()
+        : '';
+      const nextLog = {
+        ...existing,
+        date: t,
+        itemIds: merged,
+        note: existing.note || autoWeatherNote,
+        isDemo: false
+      };
       await storage.saveLog(nextLog);
       state.logsMap[t] = nextLog;
       closeSheet();
       showToast(`已将这套 ${picked.length} 件单品记入今日穿搭`);
       render();
     };
+  }
+
+  generateAll();
+  openSheet('<div id="inspire-root"></div>', async (root) => {
+    renderBody(root);
+    if (state.location && (!state.weather || state.weather.isManual)) {
+      weatherLoading = true;
+      renderBody(root);
+      try {
+        await fetchWeatherForLocation(state.location);
+        weatherLoading = false;
+        generateAll();
+        render();
+      } catch {
+        weatherLoading = false;
+        weatherError = '当前离线，可点「换城市」使用手动温度档';
+      }
+      renderBody(root);
+    }
   });
 }
 
@@ -1942,7 +2382,14 @@ async function reloadAll() {
   state.logsMap = data.logsMap;
   state.outfits = data.outfits;
   state.categories = data.categories;
+  state.location = data.location;
+  state.preferredStyle = data.preferredStyle || '全部';
   render();
+  if (state.location && !state.weather) {
+    fetchWeatherForLocation(state.location)
+      .then(() => { if (state.tab === 'outfits') render(); })
+      .catch(() => {});
+  }
 }
 
 document.querySelectorAll('.tab-item').forEach((btn) => {

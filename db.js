@@ -6,6 +6,18 @@ const DB_VERSION = 1;
 export const DEFAULT_CATEGORIES = ['上衣', '外套', '下装', '连衣裙', '鞋履', '包袋', '配饰'];
 export const CATEGORIES = [...DEFAULT_CATEGORIES];
 export const SEASONS = ['春', '夏', '秋', '冬'];
+export const STYLES = ['极简通勤', '法式优雅', '休闲松弛', '复古学院', '运动活力', '甜美温柔'];
+export const PRESET_CITIES = [
+  { name: '上海', sub: '中国', lat: 31.2222, lon: 121.4581 },
+  { name: '北京', sub: '中国', lat: 39.9042, lon: 116.4074 },
+  { name: '深圳', sub: '中国', lat: 22.5431, lon: 114.0579 },
+  { name: '广州', sub: '中国', lat: 23.1291, lon: 113.2644 },
+  { name: '杭州', sub: '中国', lat: 30.2741, lon: 120.1551 },
+  { name: '成都', sub: '中国', lat: 30.5728, lon: 104.0668 },
+  { name: '南京', sub: '中国', lat: 32.0603, lon: 118.7969 },
+  { name: '新加坡', sub: '新加坡', lat: 1.3521, lon: 103.8198 },
+  { name: '雅加达', sub: '印尼', lat: -6.2088, lon: 106.8456 }
+];
 export const STATUSES = [
   { key: 'active', label: '在穿' },
   { key: 'idle', label: '闲置' },
@@ -204,6 +216,7 @@ async function seedDemoDataIfFirstRun() {
       name: '燕麦色羊绒圆领毛衣',
       category: '上衣',
       seasons: ['秋', '冬'],
+      styles: ['极简通勤', '休闲松弛'],
       color: '燕麦',
       colorHex: '#D8CCBA',
       brand: 'COS',
@@ -221,6 +234,7 @@ async function seedDemoDataIfFirstRun() {
       name: '焦糖色双面呢长大衣',
       category: '外套',
       seasons: ['冬'],
+      styles: ['极简通勤', '法式优雅'],
       color: '焦糖',
       colorHex: '#9A6B4C',
       brand: 'Massimo Dutti',
@@ -238,6 +252,7 @@ async function seedDemoDataIfFirstRun() {
       name: '炭黑色高腰直筒西裤',
       category: '下装',
       seasons: ['春', '秋', '冬'],
+      styles: ['极简通勤'],
       color: '炭黑',
       colorHex: '#262423',
       brand: 'UNIQLO U',
@@ -255,6 +270,7 @@ async function seedDemoDataIfFirstRun() {
       name: '水洗丹宁直筒牛仔裤',
       category: '下装',
       seasons: ['春', '夏', '秋', '冬'],
+      styles: ['休闲松弛', '复古学院'],
       color: '丹宁蓝',
       colorHex: '#6F88A2',
       brand: "Levi's",
@@ -272,6 +288,7 @@ async function seedDemoDataIfFirstRun() {
       name: '纯白法式宽松牛津衬衫',
       category: '上衣',
       seasons: ['春', '秋'],
+      styles: ['极简通勤', '法式优雅', '复古学院'],
       color: '纯白',
       colorHex: '#FFFFFF',
       brand: 'MUJI',
@@ -289,6 +306,7 @@ async function seedDemoDataIfFirstRun() {
       name: '鼠尾草绿真丝吊带长裙',
       category: '连衣裙',
       seasons: ['夏'],
+      styles: ['法式优雅', '甜美温柔'],
       color: '鼠尾草',
       colorHex: '#7A9182',
       brand: 'SimpleRetro',
@@ -306,6 +324,7 @@ async function seedDemoDataIfFirstRun() {
       name: '黑色小牛皮乐福鞋',
       category: '鞋履',
       seasons: ['春', '秋', '冬'],
+      styles: ['极简通勤', '复古学院', '法式优雅'],
       color: '炭黑',
       colorHex: '#262423',
       brand: 'Sam Edelman',
@@ -323,6 +342,7 @@ async function seedDemoDataIfFirstRun() {
       name: '卡其色通勤托特包',
       category: '包袋',
       seasons: ['春', '夏', '秋', '冬'],
+      styles: ['极简通勤', '休闲松弛'],
       color: '卡其',
       colorHex: '#B99C7B',
       brand: 'Songmont',
@@ -416,10 +436,21 @@ export const storage = {
     const categories = Array.isArray(catMeta?.value) && catMeta.value.length > 0
       ? catMeta.value
       : [...DEFAULT_CATEGORIES];
-    return { items, logsMap, outfits, categories };
+    const locMeta = metaList.find((m) => m.key === 'location');
+    const styleMeta = metaList.find((m) => m.key === 'preferredStyle');
+    return {
+      items,
+      logsMap,
+      outfits,
+      categories,
+      location: locMeta?.value || null,
+      preferredStyle: styleMeta?.value || '全部'
+    };
   },
 
   saveCategories: (categories) => putOne('meta', { key: 'categories', value: categories }),
+  saveLocation: (loc) => putOne('meta', { key: 'location', value: loc }),
+  savePreferredStyle: (style) => putOne('meta', { key: 'preferredStyle', value: style }),
   saveItem: (item) => putOne('items', item),
   deleteItem: (id) => deleteOne('items', id),
   saveLog: (log) => putOne('logs', log),
