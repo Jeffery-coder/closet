@@ -31,6 +31,7 @@ const state = {
   logsMap: {}, // { 'YYYY-MM-DD': { date, itemIds, photo, note, occasion, comfort } }
   outfits: [],
   categories: [...DEFAULT_CATEGORIES],
+  brands: [], // saved historical brands
   location: null, // { name, sub, lat, lon }
   preferredStyle: '全部',
   weather: null, // { temp, feelsLike, min, max, code, desc, rainProb, isRain, fetchedAt, locKey, isManual }
@@ -40,15 +41,18 @@ const state = {
   season: '全部',
   color: '全部',
   status: 'active', // active | idle | retired | all
-  onlyLaundry: false,
   sort: 'wears_desc', // wears_desc | wears_asc | cpw_asc | idle_desc | newest
   filterOpen: false,
   // Calendar state
   calYear: new Date().getFullYear(),
   calMonth: new Date().getMonth(), // 0-indexed
   selectedDate: todayStr(),
-  // Stats subtab
-  rankTab: 'most' // most | best_cpw | idle
+  // Stats subtabs
+  rankTab: 'most', // most | best_cpw | idle
+  statDim: 'category', // category | brand | date | color
+  statMetric: 'count', // count | value
+  statDateGrain: 'month', // year | month | day
+  statScope: 'active' // active | all
 };
 
 // ---- Helpers ----
@@ -107,23 +111,33 @@ function computeItemStats() {
     const lastWornDate = dates[0] || null;
     const refDate = lastWornDate || item.purchaseDate || null;
     const idleDays = refDate ? diffDays(refDate) : null;
-    const washEvery = Number(item.washEvery) || 0;
-    const wearsSinceWash = item.lastWashedDate
-      ? dates.filter((d) => d > item.lastWashedDate).length
-      : dates.length;
-    const needsWash = Boolean(item.inLaundry) || (washEvery > 0 && wearsSinceWash >= washEvery);
     map[item.id] = {
       totalWears,
       logWears: dates.length,
       dates,
       cpw,
       lastWornDate,
-      idleDays,
-      wearsSinceWash,
-      needsWash
+      idleDays
     };
   }
   return map;
+}
+
+// Gather unique historical brands sorted by frequency in wardrobe, plus persisted meta brands
+function getBrandHistory() {
+  const counts = new Map();
+  for (const b of state.brands || []) {
+    const clean = (b || '').trim();
+    if (clean && !counts.has(clean)) counts.set(clean, 0);
+  }
+  for (const it of state.items) {
+    const clean = (it.brand || '').trim();
+    if (!clean) continue;
+    counts.set(clean, (counts.get(clean) || 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0], 'zh-CN'))
+    .map(([name, count]) => ({ name, count }));
 }
 
 function showToast(msg) {
@@ -197,32 +211,78 @@ async function searchCities(query) {
 
 function getWeatherProfile(weather) {
   if (!weather) {
-    return { seasons: ['春', '秋', '冬'], needCoat: 'optional', avoidLightShoes: false, advice: '选择所在地后，将按实时气温与降水为你智能匹配层次' };
+    return {
+      band: 'mild',
+      temp: 18,
+      seasons: ['春', '秋', '冬'],
+      needCoat: 'optional',
+      allowLayerMid: false,
+      wantWarmAcc: false,
+      avoidSummerOnly: false,
+      avoidWinterHeavy: false,
+      avoidLightShoes: false,
+      advice: '选择所在地后，将按实时气温与降水为你智能匹配层次'
+    };
   }
   const t = weather.feelsLike ?? weather.temp;
   const spread = (weather.max ?? t) - (weather.min ?? t);
-  let seasons, needCoat, baseText;
-  if (t < 10) {
-    seasons = ['冬'];
+  let band, seasons, needCoat, allowLayerMid, wantWarmAcc, avoidSummerOnly, avoidWinterHeavy, baseText;
+  if (t < 6) {
+    band = 'freezing';
+    seasons = ['冬', '秋'];
     needCoat = 'must';
-    baseText = '气温偏低，建议保暖内搭 + 厚外套叠穿';
-  } else if (t < 17) {
-    seasons = ['秋', '冬'];
+    allowLayerMid = true;
+    wantWarmAcc = true;
+    avoidSummerOnly = true;
+    avoidWinterHeavy = false;
+    baseText = `严寒天气（体感 ${t}°C），按三明治叠穿：保暖内搭 + 厚外套 + 保暖下装`;
+  } else if (t < 14) {
+    band = 'cold';
+    seasons = ['冬', '秋'];
+    needCoat = 'must';
+    allowLayerMid = false;
+    wantWarmAcc = t < 10;
+    avoidSummerOnly = true;
+    avoidWinterHeavy = false;
+    baseText = `气温偏冷（体感 ${t}°C），建议针织/卫衣打底 + 必配外套`;
+  } else if (t < 20) {
+    band = 'cool';
+    seasons = ['秋', '春', '冬'];
     needCoat = 'prefer';
-    baseText = '体感微冷，适合针织/衬衫配外套';
-  } else if (t < 24) {
-    seasons = ['春', '秋'];
+    allowLayerMid = false;
+    wantWarmAcc = false;
+    avoidSummerOnly = false;
+    avoidWinterHeavy = false;
+    baseText = '微凉舒适，适合长袖/衬衫配薄外套叠穿';
+  } else if (t < 26) {
+    band = 'mild';
+    seasons = ['春', '秋', '夏'];
     needCoat = spread >= 8 ? 'prefer' : 'optional';
-    baseText = spread >= 8 ? `舒适但昼夜温差大（${weather.min}°~${weather.max}°），建议备一件薄外套` : '温度舒适，轻薄单穿或轻叠穿刚好';
+    allowLayerMid = false;
+    wantWarmAcc = false;
+    avoidSummerOnly = false;
+    avoidWinterHeavy = true;
+    baseText = spread >= 8 ? `舒适但昼夜温差大（${weather.min}°~${weather.max}°），建议备一件薄外套` : '温度宜人，轻薄单穿刚好';
   } else {
+    band = 'hot';
     seasons = ['夏', '春'];
     needCoat = 'none';
+    allowLayerMid = false;
+    wantWarmAcc = false;
+    avoidSummerOnly = false;
+    avoidWinterHeavy = true;
     baseText = '气温较高，优先轻薄透气单品，无需外套';
   }
   const rainTip = weather.isRain ? `；今日${weather.desc}（降水概率 ${weather.rainProb}%），已避开浅色鞋并记得带伞` : '';
   return {
+    band,
+    temp: t,
     seasons,
     needCoat,
+    allowLayerMid,
+    wantWarmAcc,
+    avoidSummerOnly,
+    avoidWinterHeavy,
     avoidLightShoes: Boolean(weather.isRain),
     advice: baseText + rainTip
   };
@@ -322,14 +382,12 @@ function renderWardrobe(statsMap) {
   const el = document.getElementById('view-wardrobe');
 
   const activeItems = state.items.filter((i) => i.status === 'active');
-  const laundryItems = activeItems.filter((i) => statsMap[i.id].needsWash);
   const totalWearsAll = activeItems.reduce((s, i) => s + statsMap[i.id].totalWears, 0);
   const totalSpent = activeItems.reduce((s, i) => s + (Number(i.price) || 0), 0);
   const avgCpw = totalWearsAll > 0 && totalSpent > 0 ? totalSpent / totalWearsAll : null;
 
   // Filtered list
   let list = state.items.filter((it) => {
-    if (state.onlyLaundry && !statsMap[it.id].needsWash) return false;
     if (state.status !== 'all' && it.status !== state.status) return false;
     if (state.category !== '全部' && it.category !== state.category) return false;
     if (state.season !== '全部' && !(it.seasons || []).includes(state.season)) return false;
@@ -387,16 +445,6 @@ function renderWardrobe(statsMap) {
         <div class="summary-value">${avgCpw !== null ? formatMoney(avgCpw) : '—'}</div>
       </div>
     </div>
-
-    ${laundryItems.length > 0 || state.onlyLaundry ? `
-      <div class="laundry-banner">
-        <span>${state.onlyLaundry ? `正在查看待清洗衣物（${laundryItems.length} 件）` : `洗衣篮有 ${laundryItems.length} 件单品待清洗`}</span>
-        <div style="display:flex;gap:6px;flex-shrink:0;">
-          <button class="text-pill-btn" id="btn-toggle-laundry">${state.onlyLaundry ? '查看全部' : '只看待洗'}</button>
-          ${laundryItems.length > 0 ? `<button class="text-pill-btn primary" id="btn-wash-all">全部已洗</button>` : ''}
-        </div>
-      </div>
-    ` : ''}
 
     <div class="search-bar">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
@@ -476,7 +524,6 @@ function renderWardrobe(statsMap) {
               <div class="item-photo-wrap">
                 <img src="${getItemPhoto(it)}" alt="${esc(it.name)}" loading="lazy" />
                 ${it.status !== 'active' ? `<span class="status-badge">${statusLabelMap[it.status] || it.status}</span>` : ''}
-                ${st.needsWash ? `<span class="wash-badge">待清洗</span>` : ''}
                 <span class="wear-badge ${st.totalWears === 0 ? 'zero' : ''}">${st.totalWears} 次</span>
               </div>
               <div class="item-card-body">
@@ -514,28 +561,6 @@ function renderWardrobe(statsMap) {
   const manageCatsBtn = el.querySelector('#btn-manage-cats');
   if (manageCatsBtn) manageCatsBtn.onclick = () => openCategoryManager();
 
-  const toggleLaundryBtn = el.querySelector('#btn-toggle-laundry');
-  if (toggleLaundryBtn) {
-    toggleLaundryBtn.onclick = () => {
-      state.onlyLaundry = !state.onlyLaundry;
-      render();
-    };
-  }
-  const washAllBtn = el.querySelector('#btn-wash-all');
-  if (washAllBtn) {
-    washAllBtn.onclick = async () => {
-      const t = todayStr();
-      for (const it of laundryItems) {
-        it.inLaundry = false;
-        it.lastWashedDate = t;
-        it.isDemo = false;
-        await storage.saveItem(it);
-      }
-      state.onlyLaundry = false;
-      showToast(`已将 ${laundryItems.length} 件衣物标记为已清洗`);
-      render();
-    };
-  }
   el.querySelectorAll('[data-sort]').forEach((btn) => {
     btn.onclick = () => {
       state.sort = btn.dataset.sort;
@@ -844,20 +869,72 @@ function renderStats(statsMap) {
       .slice(0, 6);
   }
 
-  // Category distribution
-  const catDist = state.categories
-    .map((c) => ({ name: c, count: active.filter((i) => i.category === c).length }))
-    .filter((d) => d.count > 0)
-    .sort((a, b) => b.count - a.count);
+  // Multi-dimensional breakdown (category | brand | date[year/month/day] | color)
+  const statPool = state.statScope === 'all' ? state.items : active;
+  const statPoolCount = statPool.length;
+  const statPoolValue = statPool.reduce((s, i) => s + (Number(i.price) || 0), 0);
 
-  // Color distribution
-  const colorMap = {};
-  for (const it of active) {
-    if (!it.color) continue;
-    if (!colorMap[it.color]) colorMap[it.color] = { name: it.color, hex: it.colorHex || '#D8CCBA', count: 0 };
-    colorMap[it.color].count++;
+  function buildDimRows() {
+    const groups = new Map();
+    const pushItem = (key, label, it, extra = {}) => {
+      if (!groups.has(key)) {
+        groups.set(key, { key, label, count: 0, value: 0, wears: 0, items: [], ...extra });
+      }
+      const g = groups.get(key);
+      g.count += 1;
+      g.value += Number(it.price) || 0;
+      g.wears += statsMap[it.id]?.totalWears || 0;
+      g.items.push(it);
+    };
+
+    for (const it of statPool) {
+      if (state.statDim === 'category') {
+        const c = it.category || '未分类';
+        pushItem(c, c, it);
+      } else if (state.statDim === 'brand') {
+        const b = (it.brand || '').trim() || '未填品牌';
+        pushItem(b, b, it);
+      } else if (state.statDim === 'date') {
+        const raw = (it.purchaseDate || '').trim();
+        let k = '未填日期';
+        let lbl = '未填日期';
+        if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+          if (state.statDateGrain === 'year') {
+            k = raw.slice(0, 4);
+            lbl = `${k} 年`;
+          } else if (state.statDateGrain === 'month') {
+            k = raw.slice(0, 7);
+            lbl = k;
+          } else {
+            k = raw;
+            lbl = raw;
+          }
+        }
+        pushItem(k, lbl, it);
+      } else {
+        const col = it.color || '未设色系';
+        pushItem(col, col, it, { hex: it.colorHex || '#D8CCBA' });
+      }
+    }
+
+    const rows = Array.from(groups.values());
+    if (state.statDim === 'date') {
+      // Chronological newest-first, with '未填日期' at the end
+      rows.sort((a, b) => {
+        if (a.key === '未填日期') return 1;
+        if (b.key === '未填日期') return -1;
+        return a.key < b.key ? 1 : -1;
+      });
+    } else if (state.statMetric === 'value') {
+      rows.sort((a, b) => (b.value - a.value) || (b.count - a.count));
+    } else {
+      rows.sort((a, b) => (b.count - a.count) || (b.value - a.value));
+    }
+    return rows;
   }
-  const colorDist = Object.values(colorMap).sort((a, b) => b.count - a.count).slice(0, 6);
+
+  const dimRows = buildDimRows();
+  const dimMax = dimRows.reduce((m, r) => Math.max(m, state.statMetric === 'value' ? r.value : r.count), 0);
 
   const hasDemo = state.items.some((i) => i.isDemo) || state.outfits.some((o) => o.isDemo);
 
@@ -957,38 +1034,66 @@ function renderStats(statsMap) {
     </div>
 
     <div class="section-card">
-      <div class="section-head"><h2 class="section-title">品类结构</h2></div>
-      <div class="bar-list">
-        ${catDist.map((d) => {
-          const pct = totalCount ? Math.round((d.count / totalCount) * 100) : 0;
-          return `
-            <div class="bar-item">
-              <div class="bar-label-row">
-                <span class="bar-label-left">${d.name}</span>
-                <span>${d.count} 件 · ${pct}%</span>
-              </div>
-              <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
-            </div>
-          `;
-        }).join('') || '<div class="empty-state" style="padding:10px 0;"><p style="margin:0;">暂无数据</p></div>'}
+      <div class="section-head">
+        <h2 class="section-title">多维统计</h2>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="mini-pill ${state.statScope === 'active' ? 'active' : ''}" data-stat-scope="active">在穿</button>
+          <button type="button" class="mini-pill ${state.statScope === 'all' ? 'active' : ''}" data-stat-scope="all">全部</button>
+        </div>
       </div>
-    </div>
 
-    <div class="section-card">
-      <div class="section-head"><h2 class="section-title">高频色系</h2></div>
+      <div class="seg-tabs">
+        <button class="seg-btn ${state.statDim === 'category' ? 'active' : ''}" data-stat-dim="category">品类</button>
+        <button class="seg-btn ${state.statDim === 'brand' ? 'active' : ''}" data-stat-dim="brand">品牌</button>
+        <button class="seg-btn ${state.statDim === 'date' ? 'active' : ''}" data-stat-dim="date">购入日期</button>
+        <button class="seg-btn ${state.statDim === 'color' ? 'active' : ''}" data-stat-dim="color">色系</button>
+      </div>
+
+      <div class="stat-toolbar">
+        ${state.statDim === 'date' ? `
+          <div style="display:flex;gap:5px;">
+            <button type="button" class="mini-pill ${state.statDateGrain === 'year' ? 'active' : ''}" data-stat-grain="year">按年</button>
+            <button type="button" class="mini-pill ${state.statDateGrain === 'month' ? 'active' : ''}" data-stat-grain="month">按月</button>
+            <button type="button" class="mini-pill ${state.statDateGrain === 'day' ? 'active' : ''}" data-stat-grain="day">按日</button>
+          </div>
+        ` : `<span style="font-size:11.5px;color:var(--ink-3);">共 ${dimRows.length} 项 · ${statPoolCount} 件 · ${formatMoney(statPoolValue)}</span>`}
+        <div style="display:flex;gap:5px;">
+          <button type="button" class="mini-pill ${state.statMetric === 'count' ? 'active' : ''}" data-stat-metric="count">按件数</button>
+          <button type="button" class="mini-pill ${state.statMetric === 'value' ? 'active' : ''}" data-stat-metric="value">按金额</button>
+        </div>
+      </div>
+
+      ${state.statDim === 'date' ? `
+        <div style="font-size:11.5px;color:var(--ink-3);margin:-4px 0 10px;">
+          共 ${dimRows.length} 个${state.statDateGrain === 'year' ? '年份' : state.statDateGrain === 'month' ? '月份' : '日期'} · ${statPoolCount} 件 · ${formatMoney(statPoolValue)}（点条目看明细）
+        </div>
+      ` : ''}
+
       <div class="bar-list">
-        ${colorDist.map((d) => {
-          const pct = totalCount ? Math.round((d.count / totalCount) * 100) : 0;
+        ${dimRows.map((d, idx) => {
+          const val = state.statMetric === 'value' ? d.value : d.count;
+          const totalRef = state.statMetric === 'value' ? statPoolValue : statPoolCount;
+          const sharePct = totalRef > 0 ? Math.round((val / totalRef) * 100) : 0;
+          const barPct = dimMax > 0 ? Math.max(val > 0 ? 4 : 0, Math.round((val / dimMax) * 100)) : 0;
+          const fillCls = state.statDim === 'brand' || state.statDim === 'color' ? 'accent' : '';
           return `
-            <div class="bar-item">
+            <button type="button" class="bar-item clickable" data-drill-idx="${idx}">
               <div class="bar-label-row">
-                <span class="bar-label-left"><span class="color-swatch" style="background:${d.hex}"></span>${d.name}</span>
-                <span>${d.count} 件 · ${pct}%</span>
+                <span class="bar-label-left">
+                  ${state.statDim === 'color' ? `<span class="color-swatch" style="background:${d.hex}"></span>` : ''}
+                  <strong>${esc(d.label)}</strong>
+                </span>
+                <span class="bar-meta-right">
+                  ${state.statMetric === 'value'
+                    ? `${formatMoney(d.value)} · ${d.count} 件 · ${sharePct}%`
+                    : `${d.count} 件${d.value > 0 ? ` · ${formatMoney(d.value)}` : ''} · ${sharePct}%`
+                  }
+                </span>
               </div>
-              <div class="bar-track"><div class="bar-fill accent" style="width:${pct}%"></div></div>
-            </div>
+              <div class="bar-track"><div class="bar-fill ${fillCls}" style="width:${barPct}%"></div></div>
+            </button>
           `;
-        }).join('') || '<div class="empty-state" style="padding:10px 0;"><p style="margin:0;">暂无数据</p></div>'}
+        }).join('') || '<div class="empty-state" style="padding:14px 0;"><p style="margin:0;">暂无可统计单品</p></div>'}
       </div>
     </div>
 
@@ -1008,7 +1113,7 @@ function renderStats(statsMap) {
         </button>
       ` : ''}
       <div style="display:flex;align-items:center;justify-content:space-between;margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:11.5px;color:var(--ink-3);">
-        <span>当前版本：v1.5（含天气×风格智能搭配）</span>
+        <span>当前版本：v1.6（多维统计 · 品牌记忆 · 分层智能搭配）</span>
         <button type="button" id="btn-force-update" style="color:var(--accent);font-weight:500;">检查更新</button>
       </div>
     </div>
@@ -1018,6 +1123,36 @@ function renderStats(statsMap) {
     btn.onclick = () => {
       state.rankTab = btn.dataset.rank;
       render();
+    };
+  });
+  el.querySelectorAll('[data-stat-dim]').forEach((btn) => {
+    btn.onclick = () => {
+      state.statDim = btn.dataset.statDim;
+      render();
+    };
+  });
+  el.querySelectorAll('[data-stat-metric]').forEach((btn) => {
+    btn.onclick = () => {
+      state.statMetric = btn.dataset.statMetric;
+      render();
+    };
+  });
+  el.querySelectorAll('[data-stat-grain]').forEach((btn) => {
+    btn.onclick = () => {
+      state.statDateGrain = btn.dataset.statDateGrain;
+      render();
+    };
+  });
+  el.querySelectorAll('[data-stat-scope]').forEach((btn) => {
+    btn.onclick = () => {
+      state.statScope = btn.dataset.statScope;
+      render();
+    };
+  });
+  el.querySelectorAll('[data-drill-idx]').forEach((btn) => {
+    btn.onclick = () => {
+      const row = dimRows[Number(btn.dataset.drillIdx)];
+      if (row) openStatDrillSheet(row, statsMap);
     };
   });
   el.querySelectorAll('[data-stat-item]').forEach((btn) => {
@@ -1073,6 +1208,54 @@ function renderStats(statsMap) {
       location.reload();
     };
   }
+}
+
+function openStatDrillSheet(row, statsMap) {
+  const sorted = [...row.items].sort((a, b) => (Number(b.price) || 0) - (Number(a.price) || 0));
+  const avgCpw = row.wears > 0 && row.value > 0 ? row.value / row.wears : null;
+  openSheet(`
+    <div class="sheet-head">
+      <h3 class="sheet-title">${esc(row.label)}</h3>
+      <button class="text-pill-btn" id="drill-close">关闭</button>
+    </div>
+    <div class="month-pill-grid" style="margin-bottom:14px;">
+      <div class="month-pill-box">
+        <strong>${row.count}</strong>
+        <span>单品数(件)</span>
+      </div>
+      <div class="month-pill-box">
+        <strong>${formatMoney(row.value)}</strong>
+        <span>累计金额</span>
+      </div>
+      <div class="month-pill-box">
+        <strong>${avgCpw !== null ? formatMoney(avgCpw) : `${row.wears}次`}</strong>
+        <span>${avgCpw !== null ? '均次成本' : '累计穿着'}</span>
+      </div>
+    </div>
+    <div class="rank-list">
+      ${sorted.map((it) => {
+        const st = statsMap[it.id] || { totalWears: 0, cpw: null };
+        return `
+          <button class="rank-row" data-drill-item="${it.id}">
+            <img class="rank-thumb" src="${getItemPhoto(it)}" alt="" />
+            <div class="rank-info">
+              <div class="rank-name">${esc(it.name)}</div>
+              <div class="rank-sub">${esc(it.brand || it.category)}${it.purchaseDate ? ` · ${it.purchaseDate}` : ''}</div>
+            </div>
+            <div class="rank-metric">
+              <strong>${it.price ? formatMoney(it.price) : '未记价'}</strong>
+              <span>穿 ${st.totalWears} 次</span>
+            </div>
+          </button>
+        `;
+      }).join('')}
+    </div>
+  `, (root) => {
+    root.querySelector('#drill-close').onclick = closeSheet;
+    root.querySelectorAll('[data-drill-item]').forEach((btn) => {
+      btn.onclick = () => openItemDetail(btn.dataset.drillItem);
+    });
+  });
 }
 
 // ==========================================
@@ -1210,19 +1393,9 @@ function openItemDetail(itemId) {
       <div class="detail-meta-row"><span>购入价格</span><span>${item.price ? formatMoney(item.price) : '—'}</span></div>
       <div class="detail-meta-row"><span>购入日期</span><span>${esc(item.purchaseDate || '—')}</span></div>
       <div class="detail-meta-row"><span>历史初始次数</span><span>${Number(item.initialWears) || 0} 次（日历记录 ${st.logWears} 次）</span></div>
-      <div class="detail-meta-row">
-        <span>清洗状态</span>
-        <span style="color:${st.needsWash ? 'var(--accent)' : 'var(--ink-2)'};">
-          ${st.needsWash ? '待清洗' : '洁净'}（洗后已穿 ${st.wearsSinceWash} 次${item.washEvery ? ` / 满 ${item.washEvery} 次提醒` : ''}）
-        </span>
-      </div>
       <div class="detail-meta-row"><span>当前状态</span><span>${statusMap[item.status] || item.status}</span></div>
       ${item.note ? `<div class="detail-meta-row"><span>备注</span><span>${esc(item.note)}</span></div>` : ''}
     </div>
-
-    <button class="outline-btn" id="btn-toggle-wash" style="width:100%;margin-bottom:14px;">
-      ${st.needsWash ? '✓ 标记为已清洗（重置洗后次数）' : '放入待清洗洗衣篮'}
-    </button>
 
     ${st.dates.length > 0 ? `
       <div style="margin-bottom:14px;">
@@ -1272,23 +1445,6 @@ function openItemDetail(itemId) {
       };
     });
 
-    root.querySelector('#btn-toggle-wash').onclick = async () => {
-      if (st.needsWash) {
-        item.inLaundry = false;
-        item.lastWashedDate = todayStr();
-        item.isDemo = false;
-        await storage.saveItem(item);
-        showToast('已标记为已清洗，洗后穿着计数已归零');
-      } else {
-        item.inLaundry = true;
-        item.isDemo = false;
-        await storage.saveItem(item);
-        showToast('已放入待清洗洗衣篮');
-      }
-      render();
-      openItemDetail(item.id);
-    };
-
     root.querySelector('#btn-cycle-status').onclick = async () => {
       const order = ['active', 'idle', 'retired'];
       const nextStatus = order[(order.indexOf(item.status) + 1) % order.length];
@@ -1320,6 +1476,7 @@ function openItemForm(editId = null) {
   let selColor = existing?.color || '米白';
   let selColorHex = existing?.colorHex || '#F3EFE6';
   let selStatus = existing?.status || 'active';
+  const brandHistory = getBrandHistory();
 
   openSheet(`
     <div class="sheet-head">
@@ -1339,6 +1496,26 @@ function openItemForm(editId = null) {
       <div>
         <label class="field-label">单品名称 *</label>
         <input class="field-input" id="f-name" required placeholder="例如：燕麦色羊绒毛衣" value="${esc(existing?.name || '')}" />
+      </div>
+
+      <div>
+        <label class="field-label">品牌${brandHistory.length ? '（可输入新品牌，或直接点选已录品牌）' : ''}</label>
+        <div class="brand-combo">
+          <input class="field-input" id="f-brand" autocomplete="off" placeholder="如 COS / 优衣库" value="${esc(existing?.brand || '')}" />
+          ${brandHistory.length ? `
+            <button type="button" class="brand-drop-btn" id="btn-brand-drop" aria-label="展开历史品牌列表">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+          ` : ''}
+          <div class="brand-dropdown" id="brand-dropdown"></div>
+        </div>
+        ${brandHistory.length ? `
+          <div class="filter-pills" id="f-brand-chips" style="margin-top:7px;">
+            ${brandHistory.slice(0, 8).map((b) => `
+              <button type="button" class="mini-pill ${existing?.brand === b.name ? 'active' : ''}" data-quick-brand="${esc(b.name)}">${esc(b.name)}</button>
+            `).join('')}
+          </div>
+        ` : ''}
       </div>
 
       <div>
@@ -1377,18 +1554,7 @@ function openItemForm(editId = null) {
       <div class="field-row-2">
         <div>
           <label class="field-label">购入价格 (¥)</label>
-          <input class="field-input" id="f-price" type="number" step="0.01" min="0" placeholder="选填，用于算单次成本" value="${existing?.price ?? ''}" />
-        </div>
-        <div>
-          <label class="field-label">品牌</label>
-          <input class="field-input" id="f-brand" placeholder="如 COS / 优衣库" value="${esc(existing?.brand || '')}" />
-        </div>
-      </div>
-
-      <div class="field-row-2">
-        <div>
-          <label class="field-label">购入日期</label>
-          <input class="field-input" id="f-date" type="date" value="${existing?.purchaseDate || todayStr()}" />
+          <input class="field-input" id="f-price" type="number" step="0.01" min="0" placeholder="选填，算单次成本" value="${existing?.price ?? ''}" />
         </div>
         <div>
           <label class="field-label">入库前已穿次数</label>
@@ -1397,8 +1563,8 @@ function openItemForm(editId = null) {
       </div>
 
       <div>
-        <label class="field-label">穿几次后提醒清洗（选填，留空不提醒）</label>
-        <input class="field-input" id="f-wash-every" type="number" min="1" step="1" placeholder="例如：上衣填 1~2，裤子填 3，外套填 6" value="${existing?.washEvery || ''}" />
+        <label class="field-label">购入日期</label>
+        <input class="field-input" id="f-date" type="date" value="${existing?.purchaseDate || todayStr()}" />
       </div>
 
       <div>
@@ -1417,6 +1583,86 @@ function openItemForm(editId = null) {
     </form>
   `, (root) => {
     root.querySelector('#form-cancel').onclick = closeSheet;
+
+    // Brand combo: dropdown + real-time filter + quick-select chips
+    const brandInput = root.querySelector('#f-brand');
+    const brandDropdown = root.querySelector('#brand-dropdown');
+    const brandDropBtn = root.querySelector('#btn-brand-drop');
+    let dropdownOpen = false;
+
+    const syncBrandChips = () => {
+      const val = brandInput.value.trim();
+      root.querySelectorAll('[data-quick-brand]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.quickBrand === val);
+      });
+    };
+
+    const renderBrandDropdown = (filterText = '') => {
+      if (!brandHistory.length) {
+        brandDropdown.classList.remove('open');
+        return;
+      }
+      const q = filterText.trim().toLowerCase();
+      const matched = q
+        ? brandHistory.filter((b) => b.name.toLowerCase().includes(q))
+        : brandHistory;
+      if (!matched.length) {
+        brandDropdown.classList.remove('open');
+        dropdownOpen = false;
+        return;
+      }
+      brandDropdown.innerHTML = matched.map((b) => `
+        <button type="button" class="brand-option ${brandInput.value.trim() === b.name ? 'active' : ''}" data-pick-brand="${esc(b.name)}">
+          <span>${esc(b.name)}</span>
+          <small>${b.count > 0 ? `${b.count} 件` : '历史记录'}</small>
+        </button>
+      `).join('');
+      brandDropdown.classList.add('open');
+      dropdownOpen = true;
+      brandDropdown.querySelectorAll('[data-pick-brand]').forEach((opt) => {
+        opt.onmousedown = (ev) => ev.preventDefault();
+        opt.onclick = () => {
+          brandInput.value = opt.dataset.pickBrand;
+          brandDropdown.classList.remove('open');
+          dropdownOpen = false;
+          syncBrandChips();
+        };
+      });
+    };
+
+    if (brandDropBtn) {
+      brandDropBtn.onclick = () => {
+        if (dropdownOpen) {
+          brandDropdown.classList.remove('open');
+          dropdownOpen = false;
+        } else {
+          renderBrandDropdown('');
+        }
+      };
+    }
+
+    brandInput.addEventListener('focus', () => {
+      if (brandHistory.length) renderBrandDropdown(brandInput.value);
+    });
+    brandInput.addEventListener('input', () => {
+      syncBrandChips();
+      if (brandHistory.length) renderBrandDropdown(brandInput.value);
+    });
+    brandInput.addEventListener('blur', () => {
+      setTimeout(() => {
+        brandDropdown.classList.remove('open');
+        dropdownOpen = false;
+      }, 160);
+    });
+
+    root.querySelectorAll('[data-quick-brand]').forEach((btn) => {
+      btn.onclick = () => {
+        brandInput.value = btn.dataset.quickBrand;
+        brandDropdown.classList.remove('open');
+        dropdownOpen = false;
+        syncBrandChips();
+      };
+    });
 
     root.querySelector('#item-photo-input').onchange = async (e) => {
       const file = e.target.files?.[0];
@@ -1501,6 +1747,7 @@ function openItemForm(editId = null) {
       e.preventDefault();
       const name = root.querySelector('#f-name').value.trim();
       if (!name) return;
+      const brand = root.querySelector('#f-brand').value.trim();
       const item = {
         id: existing?.id || uid('item'),
         name,
@@ -1509,13 +1756,10 @@ function openItemForm(editId = null) {
         styles: Array.from(selStyles),
         color: selColor,
         colorHex: selColorHex,
-        brand: root.querySelector('#f-brand').value.trim(),
+        brand,
         price: root.querySelector('#f-price').value ? Number(root.querySelector('#f-price').value) : 0,
         purchaseDate: root.querySelector('#f-date').value || '',
         initialWears: Math.max(0, parseInt(root.querySelector('#f-init-wears').value || '0', 10)),
-        washEvery: root.querySelector('#f-wash-every').value ? Math.max(1, parseInt(root.querySelector('#f-wash-every').value, 10)) : 0,
-        lastWashedDate: existing?.lastWashedDate || '',
-        inLaundry: Boolean(existing?.inLaundry),
         status: selStatus,
         note: root.querySelector('#f-note').value.trim(),
         photo: draftPhoto,
@@ -1523,6 +1767,10 @@ function openItemForm(editId = null) {
         createdAt: existing?.createdAt || Date.now()
       };
       await storage.saveItem(item);
+      if (brand && !state.brands.includes(brand)) {
+        state.brands.push(brand);
+        await storage.saveBrands(state.brands);
+      }
       if (existing) {
         const idx = state.items.findIndex((i) => i.id === existing.id);
         state.items[idx] = item;
@@ -1837,6 +2085,40 @@ function openOutfitForm(editId = null) {
   });
 }
 
+// Classify any item (including custom categories) into standard outfit slots
+function classifySlot(item) {
+  const cat = (item.category || '').trim();
+  const name = (item.name || '').trim();
+  // 1. Exact built-in categories take highest priority (prevents e.g. '毛呢西裤' under 下装 being misread as coat)
+  if (cat === '外套') return 'coat';
+  if (cat === '连衣裙') return 'dress';
+  if (cat === '下装') return 'bottom';
+  if (cat === '鞋履') return 'shoe';
+  if (cat === '包袋') return 'bag';
+  if (cat === '配饰') return 'accessory';
+  if (cat === '上衣') return 'top';
+
+  // 2. Semantic matching on custom category name first, then item name
+  const matchText = (txt) => {
+    if (!txt) return null;
+    if (/鞋|靴|乐福|高跟|单鞋|帆布|凉鞋|拖鞋|玛丽珍|穆勒|德训|老爹/.test(txt)) return 'shoe';
+    if (/包|托特|斜挎|手提|双肩|腋下|水桶|邮差/.test(txt)) return 'bag';
+    if (/围巾|披肩|帽|手套|丝巾|耳饰|耳环|项链|戒指|手链|腰带|皮带|眼镜|墨镜|配饰|袜/.test(txt)) return 'accessory';
+    if (/连衣裙|吊带裙|长裙|茶歇裙|针织裙|衬衫裙/.test(txt) && !/半身裙|半裙|短裙/.test(txt)) return 'dress';
+    if (/下装|裤|半身裙|半裙|短裙|裙裤|百褶裙|伞裙|A字裙/.test(txt)) return 'bottom';
+    if (/外套|大衣|羽绒|棉服|棉袄|风衣|夹克|冲锋衣|西装|西服|开衫|皮衣|羊羔毛|派克|马甲|坎肩|防晒衣|棒球服|牛仔衣|皮草/.test(txt)) return 'coat';
+    if (/上衣|毛衣|针织|卫衣|衬衫|衬衣|T恤|t恤|短袖|长袖|打底|背心|吊带|Polo|polo|羊绒|高领|套头/.test(txt)) return 'top';
+    return null;
+  };
+  return matchText(cat) || matchText(name) || 'top';
+}
+
+const WARM_KEYWORDS = /羽绒|棉服|棉袄|大衣|双面呢|羊绒|羊毛|加绒|加厚|保暖|毛衣|高领|羊羔毛|派克|皮草|雪地靴|马丁靴|短靴|长靴|围巾|毛线帽|手套|厚/;
+const SUMMER_KEYWORDS = /短袖|T恤|t恤|吊带|背心|无袖|短裤|热裤|凉鞋|拖鞋|防晒|真丝|雪纺|薄款|超薄|亚麻/;
+const BASE_LAYER_KEYWORDS = /打底|衬衫|衬衣|T恤|t恤|秋衣|长袖|高领打底|保暖内衣/;
+const MID_LAYER_KEYWORDS = /毛衣|针织|羊绒|卫衣|开衫|马甲|坎肩|抓绒/;
+const WARM_ACC_KEYWORDS = /围巾|披肩|毛线帽|针织帽|帽子|手套|耳罩/;
+
 function openInspireSheet() {
   const statsMap = computeItemStats();
   let selStyle = state.preferredStyle || '全部';
@@ -1844,30 +2126,73 @@ function openInspireSheet() {
   let cityPickerOpen = !state.location;
   let weatherLoading = false;
   let weatherError = '';
-  let picked = []; // [{ slot, item }]
+  let picked = []; // [{ slotKey, roleLabel, item }]
+  let missingRoles = []; // e.g. ['厚外套', '保暖下装']
+
+  function isSummerOnly(it) {
+    const s = it.seasons || [];
+    const onlySummerTag = s.length > 0 && s.every((x) => x === '夏');
+    const nameSummer = SUMMER_KEYWORDS.test(`${it.category || ''} ${it.name || ''}`);
+    return onlySummerTag || (nameSummer && !s.includes('冬'));
+  }
+
+  function isWinterHeavy(it) {
+    const s = it.seasons || [];
+    const onlyWinterTag = s.length > 0 && s.every((x) => x === '冬');
+    const nameHeavy = /羽绒|棉服|棉袄|大衣|双面呢|羊羔毛|派克|皮草|加绒|加厚|雪地靴|围巾/.test(`${it.category || ''} ${it.name || ''}`);
+    return onlyWinterTag || nameHeavy;
+  }
+
+  function filterByClimate(pool, profile) {
+    if (!pool.length) return pool;
+    if (profile.avoidSummerOnly) {
+      const suitable = pool.filter((it) => !isSummerOnly(it));
+      if (suitable.length > 0) return suitable;
+      // In freezing/cold weather, do NOT recommend a pure summer camisole/shorts as a fake winter outfit
+      return [];
+    }
+    if (profile.avoidWinterHeavy) {
+      const suitable = pool.filter((it) => !isWinterHeavy(it));
+      if (suitable.length > 0) return suitable;
+      return [];
+    }
+    return pool;
+  }
 
   function scoreCandidate(it, existingItems, profile) {
     let w = 1.0;
+    const text = `${it.category || ''} ${it.name || ''} ${it.note || ''}`;
+
     // 1. Style preference
     if (selStyle !== '全部') {
       const sts = it.styles || [];
       if (sts.includes(selStyle)) w *= 4.0;
-      else if (sts.length === 0) w *= 1.1; // unlabeled stays versatile
+      else if (sts.length === 0) w *= 1.1;
       else w *= 0.35;
     }
-    // 2. Weather season fit
+
+    // 2. Weather season + warmth material fit
     const itemSeasons = it.seasons || [];
     if (itemSeasons.length > 0 && profile.seasons.length > 0) {
       const exactPrimary = itemSeasons.includes(profile.seasons[0]);
       const matchAny = profile.seasons.some((s) => itemSeasons.includes(s));
-      if (exactPrimary) w *= 3.0;
+      if (exactPrimary) w *= 3.2;
       else if (matchAny) w *= 1.8;
-      else w *= 0.15;
+      else w *= 0.12;
     }
+    if (profile.band === 'freezing' || profile.band === 'cold') {
+      if (WARM_KEYWORDS.test(text)) w *= profile.band === 'freezing' ? 3.5 : 2.2;
+      if (SUMMER_KEYWORDS.test(text)) w *= 0.08;
+    } else if (profile.band === 'hot') {
+      if (SUMMER_KEYWORDS.test(text)) w *= 2.4;
+      if (WARM_KEYWORDS.test(text)) w *= 0.1;
+    }
+
     // 3. Rainy day: avoid pure white / cream shoes
-    if (profile.avoidLightShoes && it.category === '鞋履' && (it.color === '纯白' || it.color === '米白')) {
+    if (profile.avoidLightShoes && classifySlot(it) === 'shoe' && (it.color === '纯白' || it.color === '米白')) {
       w *= 0.2;
     }
+
     // 4. Color harmony with already picked items
     const existingColors = existingItems.map((x) => x.color).filter(Boolean);
     const nonNeutrals = existingColors.filter((c) => !NEUTRAL_COLORS.has(c));
@@ -1875,11 +2200,12 @@ function openInspireSheet() {
       if (NEUTRAL_COLORS.has(it.color)) {
         w *= 1.35;
       } else if (existingColors.every((c) => EARTH_COLORS.has(c)) && EARTH_COLORS.has(it.color)) {
-        w *= 1.5; // cohesive earth-tone look
+        w *= 1.5;
       } else if (nonNeutrals.length >= 1 && !nonNeutrals.includes(it.color)) {
-        w *= 0.4; // avoid clashing multiple bright colors
+        w *= 0.4;
       }
     }
+
     // 5. Rediscover underworn items
     if (preferUnderworn) {
       w *= 1 / (1 + (statsMap[it.id]?.totalWears || 0) * 0.35);
@@ -1887,8 +2213,9 @@ function openInspireSheet() {
     return Math.max(0.05, w);
   }
 
-  function weightedPick(pool, existingItems, profile, excludeId = null) {
-    const candidates = pool.filter((x) => x.id !== excludeId);
+  function weightedPick(pool, existingItems, profile, excludeIds = []) {
+    const excl = new Set(Array.isArray(excludeIds) ? excludeIds : [excludeIds].filter(Boolean));
+    const candidates = pool.filter((x) => !excl.has(x.id));
     if (!candidates.length) return null;
     const weights = candidates.map((it) => scoreCandidate(it, existingItems, profile));
     const total = weights.reduce((a, b) => a + b, 0);
@@ -1900,80 +2227,125 @@ function openInspireSheet() {
     return candidates[candidates.length - 1];
   }
 
-  function getCleanPool() {
-    return state.items.filter((i) => i.status === 'active' && !statsMap[i.id]?.needsWash);
+  function getActivePool() {
+    return state.items.filter((i) => i.status === 'active');
+  }
+
+  function getSlotPool(slotKey, profile) {
+    const raw = getActivePool().filter((i) => classifySlot(i) === slotKey);
+    return filterByClimate(raw, profile);
   }
 
   function generateAll() {
     const profile = getWeatherProfile(state.weather);
-    const pool = getCleanPool();
-    const byCat = (cat) => pool.filter((i) => i.category === cat);
-    const dresses = byCat('连衣裙');
-    const tops = byCat('上衣');
-    const bottoms = byCat('下装');
-    const coats = byCat('外套');
-    const shoes = byCat('鞋履');
-    const bags = byCat('包袋');
+    const tops = getSlotPool('top', profile);
+    const bottoms = getSlotPool('bottom', profile);
+    const coats = getSlotPool('coat', profile);
+    const dresses = getSlotPool('dress', profile);
+    const shoes = getSlotPool('shoe', profile);
+    const bags = getSlotPool('bag', profile);
+    const accessories = getSlotPool('accessory', profile);
 
     const chosen = [];
+    const missing = [];
     const curItems = () => chosen.map((c) => c.item);
+    const usedIds = () => chosen.map((c) => c.item.id);
 
-    const dressChance = profile.needCoat === 'none' ? 0.42 : profile.needCoat === 'must' ? 0.12 : 0.25;
-    const useDress = dresses.length > 0 && (tops.length === 0 || bottoms.length === 0 || Math.random() < dressChance);
+    // 1. Dress vs Top + Bottom (never force a thin dress in freezing weather if tops+bottoms exist)
+    const dressChance = profile.band === 'hot' ? 0.45 : profile.band === 'mild' ? 0.32 : profile.band === 'cool' ? 0.2 : 0.08;
+    const useDress = dresses.length > 0 && (
+      (tops.length === 0 && bottoms.length === 0) ||
+      (profile.band !== 'freezing' && Math.random() < dressChance)
+    );
 
     if (useDress) {
       const d = weightedPick(dresses, curItems(), profile);
-      if (d) chosen.push({ slot: '连衣裙', item: d });
+      if (d) chosen.push({ slotKey: 'dress', roleLabel: '连衣裙', item: d });
     } else {
-      const top = weightedPick(tops, curItems(), profile);
-      if (top) chosen.push({ slot: '上衣', item: top });
-      const bottom = weightedPick(bottoms, curItems(), profile);
-      if (bottom) chosen.push({ slot: '下装', item: bottom });
+      // In freezing weather (<6°C), support sandwich layering: base layer + mid warm layer if both exist
+      if (profile.allowLayerMid && tops.length >= 2) {
+        const baseCandidates = tops.filter((t) => BASE_LAYER_KEYWORDS.test(`${t.category} ${t.name}`) && !MID_LAYER_KEYWORDS.test(t.name));
+        const midCandidates = tops.filter((t) => MID_LAYER_KEYWORDS.test(`${t.category} ${t.name}`));
+        if (baseCandidates.length > 0 && midCandidates.length > 0) {
+          const base = weightedPick(baseCandidates, curItems(), profile);
+          if (base) chosen.push({ slotKey: 'top', roleLabel: '内搭', item: base });
+          const mid = weightedPick(midCandidates, curItems(), profile, usedIds());
+          if (mid) chosen.push({ slotKey: 'top', roleLabel: '保暖中层', item: mid });
+        } else {
+          const top = weightedPick(tops, curItems(), profile);
+          if (top) chosen.push({ slotKey: 'top', roleLabel: '保暖上衣', item: top });
+        }
+      } else {
+        const top = weightedPick(tops, curItems(), profile);
+        if (top) chosen.push({ slotKey: 'top', roleLabel: profile.needCoat === 'must' ? '内搭' : '上衣', item: top });
+      }
+      if (!chosen.some((c) => c.slotKey === 'top')) {
+        missing.push(profile.band === 'freezing' || profile.band === 'cold' ? '保暖上衣/内搭' : '上衣');
+      }
+
+      const bottom = weightedPick(bottoms, curItems(), profile, usedIds());
+      if (bottom) {
+        chosen.push({ slotKey: 'bottom', roleLabel: '下装', item: bottom });
+      } else {
+        missing.push(profile.band === 'freezing' || profile.band === 'cold' ? '保暖长裤/下装' : '下装');
+      }
     }
 
-    if (coats.length > 0 && profile.needCoat !== 'none') {
-      const takeCoat = profile.needCoat === 'must' || (profile.needCoat === 'prefer' ? Math.random() < 0.85 : Math.random() < 0.35);
+    // 2. Coat / Outer layer
+    if (profile.needCoat !== 'none') {
+      const takeCoat = profile.needCoat === 'must' || (profile.needCoat === 'prefer' ? Math.random() < 0.88 : Math.random() < 0.35);
       if (takeCoat) {
-        const coat = weightedPick(coats, curItems(), profile);
-        if (coat) chosen.push({ slot: '外套', item: coat });
+        const coat = weightedPick(coats, curItems(), profile, usedIds());
+        if (coat) {
+          chosen.push({ slotKey: 'coat', roleLabel: profile.band === 'freezing' ? '厚外套' : '外套', item: coat });
+        } else if (profile.needCoat === 'must') {
+          missing.push(profile.band === 'freezing' ? '厚外套（羽绒服/大衣）' : '外套');
+        }
       }
     }
 
-    if (shoes.length > 0) {
-      const shoe = weightedPick(shoes, curItems(), profile);
-      if (shoe) chosen.push({ slot: '鞋履', item: shoe });
-    }
-    if (bags.length > 0) {
-      const bag = weightedPick(bags, curItems(), profile);
-      if (bag) chosen.push({ slot: '包袋', item: bag });
+    // 3. Shoes
+    const shoe = weightedPick(shoes, curItems(), profile, usedIds());
+    if (shoe) {
+      chosen.push({ slotKey: 'shoe', roleLabel: '鞋履', item: shoe });
+    } else if (getActivePool().length > 0) {
+      missing.push('鞋履');
     }
 
-    // Fallback when user uses fully custom categories
-    if (chosen.length === 0 && pool.length > 0) {
-      const rest = [...pool];
-      for (let k = 0; k < Math.min(3, rest.length); k++) {
-        const pick = weightedPick(rest, curItems(), profile);
-        if (!pick) break;
-        chosen.push({ slot: pick.category, item: pick });
-        const idx = rest.findIndex((x) => x.id === pick.id);
-        if (idx >= 0) rest.splice(idx, 1);
-      }
+    // 4. Warm accessory in cold/freezing weather (scarf / beanie / gloves)
+    if (profile.wantWarmAcc && accessories.length > 0) {
+      const warmAccs = accessories.filter((a) => WARM_ACC_KEYWORDS.test(`${a.category} ${a.name}`));
+      const acc = weightedPick(warmAccs.length ? warmAccs : accessories, curItems(), profile, usedIds());
+      if (acc) chosen.push({ slotKey: 'accessory', roleLabel: '保暖配饰', item: acc });
     }
+
+    // 5. Bag
+    const bag = weightedPick(bags, curItems(), profile, usedIds());
+    if (bag) {
+      chosen.push({ slotKey: 'bag', roleLabel: '包袋', item: bag });
+    }
+
+    // Order layers logically: Outer -> Mid/Base -> Dress -> Bottom -> Shoe -> Warm Acc -> Bag
+    const orderRank = { 厚外套: 1, 外套: 1, 保暖中层: 2, 保暖上衣: 2, 内搭: 3, 上衣: 3, 连衣裙: 3, 下装: 4, 鞋履: 5, 保暖配饰: 6, 包袋: 7 };
+    chosen.sort((a, b) => (orderRank[a.roleLabel] || 9) - (orderRank[b.roleLabel] || 9));
+
     picked = chosen;
+    missingRoles = missing;
   }
 
   function swapSingle(slotIdx) {
     const entry = picked[slotIdx];
     if (!entry) return;
     const profile = getWeatherProfile(state.weather);
-    const pool = getCleanPool().filter((i) => i.category === entry.slot);
+    const pool = getSlotPool(entry.slotKey, profile);
     const others = picked.filter((_, idx) => idx !== slotIdx).map((x) => x.item);
-    const next = weightedPick(pool, others, profile, entry.item.id);
+    const excludeIds = picked.map((x) => x.item.id);
+    const next = weightedPick(pool, others, profile, excludeIds);
     if (!next) {
-      showToast(`「${entry.slot}」里没有其他可替换的洁净单品了`);
+      showToast(`没有其他适合当前温度的「${entry.roleLabel}」可替换了`);
       return;
     }
-    picked[slotIdx] = { slot: entry.slot, item: next };
+    picked[slotIdx] = { ...entry, item: next };
   }
 
   function renderBody(root) {
@@ -2061,17 +2433,23 @@ function openInspireSheet() {
             <span style="font-size:11.5px;color:var(--ink-3);">${picked.length} 件</span>
           </div>
           ${picked.length === 0
-            ? `<div class="empty-state" style="padding:20px 0;"><p style="margin:0;">衣橱暂无可搭配的洁净在穿单品</p></div>`
+            ? `<div class="empty-state" style="padding:20px 0;"><p style="margin:0;">衣橱里暂无适合当前温度的在穿单品</p></div>`
             : `<div class="worn-strip">
                 ${picked.map((entry, idx) => `
                   <div class="inspire-item">
                     <img src="${getItemPhoto(entry.item)}" alt="" />
+                    <span class="inspire-slot-tag">${esc(entry.roleLabel)}</span>
                     <button type="button" class="swap-one-btn" data-swap-idx="${idx}">换</button>
                     <div class="worn-mini-name">${esc(entry.item.name)}</div>
                   </div>
                 `).join('')}
               </div>`
           }
+          ${missingRoles.length > 0 ? `
+            <div class="inspire-missing-tip">
+              衣橱中暂未匹配到适合当前气温的：<strong>${esc(missingRoles.join('、'))}</strong>（可先录入对应在穿单品，或检查其适用季节设置）。
+            </div>
+          ` : ''}
         </div>
 
         <div class="data-actions">
@@ -2402,6 +2780,7 @@ async function reloadAll() {
   state.logsMap = data.logsMap;
   state.outfits = data.outfits;
   state.categories = data.categories;
+  state.brands = data.brands || [];
   state.location = data.location;
   state.preferredStyle = data.preferredStyle || '全部';
   render();

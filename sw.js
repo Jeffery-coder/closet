@@ -1,10 +1,10 @@
-const CACHE_NAME = 'suyi-closet-v5';
+const CACHE_NAME = 'suyi-closet-v6';
 const ASSETS = [
   './',
   './index.html',
-  './styles.css?v=5',
+  './styles.css?v=6',
   './db.js',
-  './app.js?v=5',
+  './app.js?v=6',
   './manifest.json',
   './icon-192.png',
   './icon-512.png'

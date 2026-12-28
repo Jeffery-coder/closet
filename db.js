@@ -438,17 +438,21 @@ export const storage = {
       : [...DEFAULT_CATEGORIES];
     const locMeta = metaList.find((m) => m.key === 'location');
     const styleMeta = metaList.find((m) => m.key === 'preferredStyle');
+    const brandMeta = metaList.find((m) => m.key === 'brands');
+    const savedBrands = Array.isArray(brandMeta?.value) ? brandMeta.value : [];
     return {
       items,
       logsMap,
       outfits,
       categories,
+      brands: savedBrands,
       location: locMeta?.value || null,
       preferredStyle: styleMeta?.value || '全部'
     };
   },
 
   saveCategories: (categories) => putOne('meta', { key: 'categories', value: categories }),
+  saveBrands: (brands) => putOne('meta', { key: 'brands', value: brands }),
   saveLocation: (loc) => putOne('meta', { key: 'location', value: loc }),
   savePreferredStyle: (style) => putOne('meta', { key: 'preferredStyle', value: style }),
   saveItem: (item) => putOne('items', item),
@@ -476,12 +480,15 @@ export const storage = {
     const categories = Array.isArray(catMeta?.value) && catMeta.value.length > 0
       ? catMeta.value
       : [...DEFAULT_CATEGORIES];
+    const brandMeta = metaList.find((m) => m.key === 'brands');
+    const brands = Array.isArray(brandMeta?.value) ? brandMeta.value : [];
     return JSON.stringify(
       {
         app: 'suyi-closet',
         version: 2,
         exportedAt: new Date().toISOString(),
         categories,
+        brands,
         items,
         logs,
         outfits
@@ -502,6 +509,9 @@ export const storage = {
     for (const ofit of parsed.outfits || []) await putOne('outfits', ofit);
     if (Array.isArray(parsed.categories) && parsed.categories.length > 0) {
       await putOne('meta', { key: 'categories', value: parsed.categories });
+    }
+    if (Array.isArray(parsed.brands) && parsed.brands.length > 0) {
+      await putOne('meta', { key: 'brands', value: parsed.brands });
     }
     await putOne('meta', { key: 'seeded', value: true });
   }
